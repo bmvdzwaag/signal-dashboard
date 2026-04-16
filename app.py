@@ -7,26 +7,68 @@ Can run in two modes:
 
 The bot pushes signals via POST /signal with an API key.
 Visitors see a live-updating page at GET /.
+
+Signals are saved to a JSON file so history survives server restarts.
 """
 
+import json
 import os
 import threading
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import Flask, request, jsonify
 
 log = logging.getLogger(__name__)
 
-# API key protects the POST /signal endpoint so only your bot can push signals.
-# Set via environment variable on the hosted version, or defaults to this value locally.
 API_KEY = os.environ.get("DASHBOARD_API_KEY", "change-me-to-something-secret")
+
+HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signals.json")
+HISTORY_LOCK = threading.Lock()
 
 _latest = {
     "direction": None,
     "time": None,
     "history": [],
 }
+
+
+def _load_history():
+    """Load signal history from disk."""
+    if not os.path.isfile(HISTORY_FILE):
+        return
+    try:
+        with open(HISTORY_FILE, "r") as f:
+            data = json.load(f)
+        _latest["history"] = data.get("history", [])
+        if _latest["history"]:
+            _latest["direction"] = _latest["history"][0]["direction"]
+            _latest["time"] = _latest["history"][0]["time"]
+    except Exception as e:
+        log.warning(f"Could not load history: {e}")
+
+
+def _save_history():
+    """Save signal history to disk."""
+    try:
+        with open(HISTORY_FILE, "w") as f:
+            json.dump({"history": _latest["history"]}, f)
+    except Exception as e:
+        log.warning(f"Could not save history: {e}")
+
+
+def _prune_old_signals(days=7):
+    """Remove signals older than N days."""
+    cutoff = datetime.now() - timedelta(days=days)
+    _latest["history"] = [
+        s for s in _latest["history"]
+        if datetime.strptime(s["time"], "%Y-%m-%d %H:%M:%S") > cutoff
+    ]
+
+
+# Load saved history on startup
+_load_history()
+
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -108,10 +150,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 0.85rem;
     color: #666;
   }
+  .filter-bar {
+    margin: 10px 20px 0;
+    display: flex;
+    gap: 8px;
+  }
+  .filter-btn {
+    padding: 6px 16px;
+    border-radius: 8px;
+    border: 1px solid #333;
+    background: #1a1a2e;
+    color: #888;
+    cursor: pointer;
+    font-size: 0.8rem;
+    transition: all 0.2s;
+  }
+  .filter-btn:hover { border-color: #555; color: #ccc; }
+  .filter-btn.active { border-color: #00cc00; color: #00cc00; background: #0a2e0a; }
   .history {
     width: 100%;
     max-width: 500px;
-    margin: 10px 20px 40px;
+    margin: 15px 20px 40px;
   }
   .history h2 {
     font-size: 0.9rem;
@@ -135,6 +194,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .history-item .dir.buy { color: #00ff00; }
   .history-item .dir.sell { color: #ff006a; }
   .history-item .time { color: #666; }
+  .history-empty {
+    color: #444;
+    font-size: 0.85rem;
+    padding: 20px 14px;
+    text-align: center;
+  }
 </style>
 </head>
 <body>
@@ -148,12 +213,60 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="live-badge"><span class="status-dot"></span>Live</div>
   </div>
 
+  <div class="filter-bar">
+    <button class="filter-btn active" data-hours="24">24h</button>
+    <button class="filter-btn" data-hours="48">48h</button>
+    <button class="filter-btn" data-hours="168">7d</button>
+    <button class="filter-btn" data-hours="0">All</button>
+  </div>
+
   <div class="history">
     <h2>Signal History</h2>
     <div id="history-list"></div>
   </div>
 
   <script>
+    let filterHours = 24;
+    let allHistory = [];
+
+    function toLocal(utcStr) {
+      const d = new Date(utcStr.replace(" ", "T") + "Z");
+      const pad = n => String(n).padStart(2, "0");
+      return d.getFullYear() + "-" + pad(d.getMonth()+1) + "-" + pad(d.getDate())
+           + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+    }
+
+    document.querySelectorAll(".filter-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".filter-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        filterHours = parseInt(btn.dataset.hours);
+        renderHistory();
+      });
+    });
+
+    function renderHistory() {
+      const list = document.getElementById("history-list");
+      list.innerHTML = "";
+      const now = new Date();
+      const filtered = filterHours === 0 ? allHistory : allHistory.filter(h => {
+        const t = new Date(h.time.replace(" ", "T") + "Z");
+        return (now - t) < filterHours * 3600 * 1000;
+      });
+      if (filtered.length === 0) {
+        list.innerHTML = '<div class="history-empty">No signals in this period</div>';
+        return;
+      }
+      filtered.forEach(h => {
+        const item = document.createElement("div");
+        item.className = "history-item";
+        const cls = h.direction.toLowerCase();
+        item.innerHTML = '<span class="dir ' + cls + '">' + h.direction + '</span>'
+                       + '<span class="time">' + toLocal(h.time) + '</span>';
+        list.appendChild(item);
+      });
+    }
+
     async function poll() {
       try {
         const res = await fetch("/latest");
@@ -161,30 +274,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const card = document.getElementById("card");
         const dir = document.getElementById("direction");
         const time = document.getElementById("time");
-        const list = document.getElementById("history-list");
 
         if (data.direction) {
           const cls = data.direction.toLowerCase();
           card.className = "signal-card " + cls;
           dir.textContent = data.direction;
-          time.textContent = data.time;
+          time.textContent = toLocal(data.time);
         } else {
           card.className = "signal-card waiting";
           dir.textContent = "WAITING FOR SIGNAL";
           time.textContent = "";
         }
 
-        list.innerHTML = "";
-        if (data.history) {
-          data.history.forEach(h => {
-            const item = document.createElement("div");
-            item.className = "history-item";
-            const cls = h.direction.toLowerCase();
-            item.innerHTML = '<span class="dir ' + cls + '">' + h.direction + '</span>'
-                           + '<span class="time">' + h.time + '</span>';
-            list.appendChild(item);
-          });
-        }
+        allHistory = data.history || [];
+        renderHistory();
       } catch(e) {}
     }
 
@@ -212,7 +315,6 @@ def create_app():
 
     @app.route("/signal", methods=["POST"])
     def receive_signal():
-        # Verify API key
         key = request.headers.get("X-API-Key", "")
         if key != API_KEY:
             return jsonify({"status": "error", "message": "unauthorized"}), 401
@@ -224,10 +326,14 @@ def create_app():
         if direction not in ("BUY", "SELL"):
             return jsonify({"status": "ignored"}), 200
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _latest["direction"] = direction
-        _latest["time"] = now
-        _latest["history"].insert(0, {"direction": direction, "time": now})
-        _latest["history"] = _latest["history"][:50]
+
+        with HISTORY_LOCK:
+            _latest["direction"] = direction
+            _latest["time"] = now
+            _latest["history"].insert(0, {"direction": direction, "time": now})
+            _prune_old_signals(days=7)
+            _save_history()
+
         log.info(f"Dashboard updated: {direction} at {now}")
         return jsonify({"status": "ok"}), 200
 
